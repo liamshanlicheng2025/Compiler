@@ -224,6 +224,10 @@ void LLBuilder::raw(const std::string& line) {
     module_.header.push_back(line);
 }
 
+void LLBuilder::addStructLayout(const std::string& name, StructLayout layout) {
+    module_.structLayouts[name] = std::move(layout);
+}
+
 void LLBuilder::beginFunction(
     const Type& retType, const std::string& name,
     std::vector<std::pair<Type, std::string>> params) {

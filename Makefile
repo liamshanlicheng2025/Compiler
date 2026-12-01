@@ -16,7 +16,7 @@ FORCE    := -include RustLexerBase.h -include RustParserBase.h
 LIBS     := $(ANTLR_PREFIX)/lib/libantlr4-runtime.a -l:libuuid.so.1 -lpthread
 
 SRCS := $(wildcard src/*.cpp src/ast/*.cpp src/builder/*.cpp src/semantic/*.cpp \
-                   src/ir/*.cpp grammar/cpp/*.cpp generated/*.cpp)
+                   src/ir/*.cpp src/codegen/*.cpp grammar/cpp/*.cpp generated/*.cpp)
 
 build:
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(FORCE) $(SRCS) -o compiler $(LIBS)

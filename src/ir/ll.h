@@ -117,10 +117,20 @@ struct Function {
     void emit(std::ostringstream& out) const;
 };
 
+// codegen 用的结构体布局表（不参与 emit 打印，是对象树的元数据）：
+// GEP/alloca 翻译时按字段偏移寻址，不必再碰语义层 AST
+struct StructLayout {
+    int bytes = 0;                  // 总字节数（含对齐尾填充）
+    int align = 4;                  // 对齐要求（字节）
+    std::vector<int> fieldOffsets;  // 按声明序的字段字节偏移
+};
+
 struct Module {
     std::vector<std::string> header;                          // 顶格行原文
     std::vector<std::pair<std::string, std::string>> globals; // (@.str.N, 原始内容)
     std::vector<Function> functions;
+    // struct 名 → 布局（含内建 "Vec"）；Type::structBytes 为 -1 时查这张表
+    std::unordered_map<std::string, StructLayout> structLayouts;
     std::string emit() const;   // 完整 .ll 文本
 };
 
@@ -136,6 +146,7 @@ public:
 
     // ---- 模块区 ----
     void raw(const std::string& line);                   // 顶格行（target/declare/%struct）
+    void addStructLayout(const std::string& name, StructLayout layout);
 
     // ---- 函数 ----
     void beginFunction(const Type& retType, const std::string& name,

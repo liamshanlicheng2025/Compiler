@@ -780,6 +780,8 @@ void IRGenerator::visit(Crate& node) {
     ir_.raw("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)");
     // Vec<T> 的运行时表示：{ data, len, cap }
     ir_.raw("%struct.Vec = type { ptr, i32, i32 }");
+    // Vec 是内建聚合体，没有 StructDef 节点可挂——布局在这里手工登记
+    ir_.addStructLayout("Vec", {12, 4, {0, 4, 8}});
     ir_.raw("");
     // 嵌套函数/结构体收集：块内 ItemStmt 包的 fn/struct 提升到模块级
     //（Rust 嵌套 fn 不捕获环境，提升语义不变）。先收集、后统一发射
@@ -936,6 +938,20 @@ void IRGenerator::visit(StructDef& node) {
     }
     line += " }";
     ir_.raw(line);
+
+    // codegen 布局表：与 sizeOfType 同一套 rv32 ilp32 规则
+    ll::StructLayout layout;
+    layout.align = 1;
+    int off = 0;
+    for (auto& f : node.fields) {
+        int a = alignOfType(f.type);
+        layout.align = std::max(layout.align, a);
+        off = (off + a - 1) / a * a;
+        layout.fieldOffsets.push_back(off);
+        off += sizeOfType(f.type);
+    }
+    layout.bytes = (off + layout.align - 1) / layout.align * layout.align;
+    ir_.addStructLayout(node.name, layout);
 }
 
 void IRGenerator::visit(Function& node) {
