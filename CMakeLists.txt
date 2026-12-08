@@ -63,6 +63,9 @@ add_executable(compiler
     src/ir/ir_generator.cpp
     src/ir/ll.cpp
     src/codegen/codegen.cpp
+    src/codegen/asm_printer.cpp
+    src/codegen/frame.cpp
+    src/codegen/regalloc.cpp
     grammar/cpp/RustLexerBase.cpp
     grammar/cpp/RustParserBase.cpp
     ${GENERATED_SRCS})
