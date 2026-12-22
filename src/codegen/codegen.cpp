@@ -22,8 +22,7 @@
 //      （溢出槽统一 4 字节，小整数高位语义无关）。
 //
 // 里程碑分工（docs/codegen-overview-and-plan.md §5）：
-//   C1（本文件 TODO）：Alloca/Load/Store/算术/位/ICmp/ZExt/SExt/Trunc/
-//                      Br/BrCond/Ret/RetVoid/Call
+//   C1 已完成：Alloca/Load/Store/算术/位/ICmp/ZExt/Trunc/Br/BrCond/Ret/Call
 //   C2：字符串常量（.rodata + Global 取地址）、>8 参数压栈
 //   C3：GEP（数组/struct 字段偏移，用 m.structLayouts）
 //   C4：i64 双字（lo/hi 两个物理寄存器拼）
@@ -38,15 +37,17 @@ std::string blockLabel(const std::string& fnName, const std::string& bbName) {
     return ".L" + AsmPrinter::sanitize(fnName) + "_" + AsmPrinter::sanitize(bbName);
 }
 
-// ---- epilogue：在每条 Ret/RetVoid 处现打 ----
-// 伪代码：
-//   out.emitLoad("ra", fi.raOffset, "sp", 4)          // 恢复返回地址
-//   恢复 sp：fi.frameSize ∈ [-2048,2047] → addi sp, sp, frameSize
-//            否则 → out.emitLoadImm("t0", frameSize) + add sp, sp, t0
-//   out.instr("jr", "ra")
+// epilogue：在每条 Ret/RetVoid 处现打——恢复 ra、收帧、jr ra。
+// frameSize 超 12 位立即数范围时降级为 li+add
 void emitEpilogue(AsmPrinter& out, const FrameInfo& fi) {
-    // TODO(C1)：按上面伪代码实现
-    (void)out; (void)fi;
+    out.emitLoad("ra", fi.raOffset, "sp", 4);
+    if (fi.frameSize <= 2047) {
+        out.instr("addi", "sp, sp, " + std::to_string(fi.frameSize));
+    } else {
+        out.emitLoadImm("t0", fi.frameSize);
+        out.instr("add", "sp, sp, t0");
+    }
+    out.instr("jr", "ra");
 }
 
 // ---- 单条指令翻译 ----
@@ -70,123 +71,162 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
         break;
 
     case Op::Load:
-        // 伪代码：
-        //   ra.loadOp(in.operands[0], "t1")          // t1 = 地址
-        //   out.emitLoad("t0", 0, "t1", in.type.size())
-        //      // 宽度跟 type：i1/i8→lbu，i32/ptr→lw（i64 → C4 拆两条）
-        //   ra.storeReg(in.result.text, "t0")
+        // t1=地址 → 按 type 宽度加载到 t0 → 存回结果溢出槽
+        ra.loadOp(in.operands[0], "t1");
+        out.emitLoad("t0", 0, "t1", in.type.size());
+        ra.storeReg(in.result.text, "t0");
         break;
 
     case Op::Store:
-        // 伪代码：
-        //   ra.loadOp(in.operands[0], "t0")          // t0 = 值
-        //   ra.loadOp(in.operands[1], "t1")          // t1 = 地址
-        //   out.emitStore("t0", 0, "t1", in.type.size())
+        // t0=值，t1=地址 → 按 type 宽度存
+        ra.loadOp(in.operands[0], "t0");
+        ra.loadOp(in.operands[1], "t1");
+        out.emitStore("t0", 0, "t1", in.type.size());
         break;
 
     case Op::Add: case Op::Sub: case Op::Mul:
     case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
     case Op::And: case Op::Or: case Op::Xor:
     case Op::Shl: case Op::AShr: case Op::LShr: {
-        // 伪代码（全部同一模式，只是助记符映射）：
-        //   ra.loadOp(in.operands[0], "t0")
-        //   ra.loadOp(in.operands[1], "t1")
-        //   out.instr(助记符, "t0, t0, t1")
-        //   ra.storeReg(in.result.text, "t0")
-        // 助记符映射表（LLVM → rv32，ISA 手册 M 扩展）：
-        //   Add→add  Sub→sub  Mul→mul  SDiv→div  UDiv→divu
-        //   SRem→rem URem→remu And→and Or→or    Xor→xor
-        //   Shl→sll  AShr→sra  LShr→srl
-        // 语义核对（都一致，放心直译）：
-        //   - div/rem 都是向零取整；RISC-V 除零=商全1/余=被除数不 trap，
-        //     与 clang -O0 直发 div 行为一致（LLVM 里除零是 UB，不管）；
-        //   - 移位：硬件自动取移位量低 5 位，IR 阶段已做过计数掩码，双保险；
-        //   - 加减乘溢出都是回绕，一致。
-        // ★ type 是 i64 时走 C4 双字序列，这里先 abort 占位。
+        // 整数二元运算：loadOp 两操作数 → 一条 rv32 指令 → 存回。
+        // 语义全部与 LLVM 一致：div/rem 同向零取整（RISC-V 除零不 trap，
+        // 与 clang -O0 直发 div 行为相同）；移位硬件自动取计数低 5 位
+        // （IR 阶段已做掩码，双保险）；加减乘溢出回绕。
+        if (in.type.kind == ll::Type::Kind::I64) {
+            std::cerr << "codegen: i64 binary op not supported yet (C4)\n";
+            std::abort();
+        }
+        const char* mnemonic = nullptr;
+        switch (in.op) {   // LLVM → rv32（M 扩展提供乘除）
+            case Op::Add:  mnemonic = "add";  break;
+            case Op::Sub:  mnemonic = "sub";  break;
+            case Op::Mul:  mnemonic = "mul";  break;
+            case Op::SDiv: mnemonic = "div";  break;
+            case Op::UDiv: mnemonic = "divu"; break;
+            case Op::SRem: mnemonic = "rem";  break;
+            case Op::URem: mnemonic = "remu"; break;
+            case Op::And:  mnemonic = "and";  break;
+            case Op::Or:   mnemonic = "or";   break;
+            case Op::Xor:  mnemonic = "xor";  break;
+            case Op::Shl:  mnemonic = "sll";  break;
+            case Op::AShr: mnemonic = "sra";  break;
+            case Op::LShr: mnemonic = "srl";  break;
+            default: break;
+        }
+        ra.loadOp(in.operands[0], "t0");
+        ra.loadOp(in.operands[1], "t1");
+        out.instr(mnemonic, "t0, t0, t1");
+        ra.storeReg(in.result.text, "t0");
         break;
     }
 
     case Op::ICmp: {
-        // 伪代码：
-        //   ra.loadOp(in.operands[0], "t0")
-        //   ra.loadOp(in.operands[1], "t1")
-        //   按 in.auxStr（谓词）展开成 1-2 条 rv32 指令，结果 0/1 放 t0：
-        //     "eq"  → xor t0, t0, t1 ; seqz t0, t0      （异或为 0 → 1）
-        //     "ne"  → xor t0, t0, t1 ; snez t0, t0
-        //     "slt" → slt t0, t0, t1
-        //     "sgt" → slt t0, t1, t0                    （换位）
-        //     "sle" → slt t0, t1, t0 ; seqz t0, t0      （≤ = 非大于）
-        //     "sge" → slt t0, t0, t1 ; seqz t0, t0      （≥ = 非小于）
-        //     "ult" → sltu t0, t0, t1
-        //     "ugt" → sltu t0, t1, t0
-        //     "ule" → sltu t0, t1, t0 ; seqz t0, t0
-        //     "uge" → sltu t0, t0, t1 ; seqz t0, t0
-        //   ra.storeReg(in.result.text, "t0")
-        // （结果类型是 i1，但溢出槽统一 4 字节，0/1 存进去即可）
+        // 整数比较：rv32 只有 slt/sltu 两种真比较，其余谓词靠组合。
+        // eq/ne 用 xor 归零再 seqz/snez；sgt/sle/sge 靠换位或加 seqz 取反。
+        // 结果恒为 0/1，存进 4 字节溢出槽
+        if (in.type.kind == ll::Type::Kind::I64) {
+            std::cerr << "codegen: i64 icmp not supported yet (C4)\n";
+            std::abort();
+        }
+        ra.loadOp(in.operands[0], "t0");
+        ra.loadOp(in.operands[1], "t1");
+        const std::string& p = in.auxStr;
+        if      (p == "eq")  { out.instr("xor",  "t0, t0, t1"); out.instr("seqz", "t0, t0"); }
+        else if (p == "ne")  { out.instr("xor",  "t0, t0, t1"); out.instr("snez", "t0, t0"); }
+        else if (p == "slt") { out.instr("slt",  "t0, t0, t1"); }
+        else if (p == "sgt") { out.instr("slt",  "t0, t1, t0"); }
+        else if (p == "sle") { out.instr("slt",  "t0, t1, t0"); out.instr("seqz", "t0, t0"); }
+        else if (p == "sge") { out.instr("slt",  "t0, t0, t1"); out.instr("seqz", "t0, t0"); }
+        else if (p == "ult") { out.instr("sltu", "t0, t0, t1"); }
+        else if (p == "ugt") { out.instr("sltu", "t0, t1, t0"); }
+        else if (p == "ule") { out.instr("sltu", "t0, t1, t0"); out.instr("seqz", "t0, t0"); }
+        else if (p == "uge") { out.instr("sltu", "t0, t0, t1"); out.instr("seqz", "t0, t0"); }
+        else {
+            std::cerr << "codegen: unknown icmp predicate: " << p << "\n";
+            std::abort();
+        }
+        ra.storeReg(in.result.text, "t0");
         break;
     }
 
     case Op::ZExt:
-        // 伪代码：我们的槽统一 4 字节，i1/i8 的值本来就以 0..N 存着——
-        // zext 就是一次"值搬家"：
-        //   ra.loadOp(in.operands[0], "t0")
-        //   ra.storeReg(in.result.text, "t0")
+        // 溢出槽统一 4 字节，小整数值高位本来就是 0——纯搬家
+        ra.loadOp(in.operands[0], "t0");
+        ra.storeReg(in.result.text, "t0");
         break;
 
     case Op::SExt:
-        // 伪代码：i32 以下同理搬家；源是 i8 且要看符号时（C1 遇不到，
-        // IR 阶段 bool→i32 用 zext）先 abort 占位。
-        // i32→i64 是 C4 的活。
-        break;
+        // C1 不会出现：IR 的 bool→i32 全走 zext，i32→i64 是 C4。
+        // 真出现时按源宽度移位还原符号（i8：slli 24 + srai 24）
+        std::cerr << "codegen: sext not supported yet\n";
+        std::abort();
 
-    case Op::Trunc:
-        // 伪代码：保留低 8 位（目标 i8）或低 1 位（目标 i1）再搬家：
-        //   ra.loadOp(in.operands[0], "t0")
-        //   目标 i8 → andi t0, t0, 0xff；目标 i1 → andi t0, t0, 1
-        //   ra.storeReg(in.result.text, "t0")
-        // （掩码按 in.auxType 的 size() 决定：1 字节→0xff；i1 用 kind 判断）
+    case Op::Trunc: {
+        // 掩码保留低位：目标 i1 → 0x1，i8 → 0xff（按 auxType.kind 区分，
+        // 两者 size() 都是 1，不能靠大小判断）
+        ra.loadOp(in.operands[0], "t0");
+        int mask = (in.auxType.kind == ll::Type::Kind::I1) ? 0x1 : 0xff;
+        out.instr("andi", "t0, t0, " + std::to_string(mask));
+        ra.storeReg(in.result.text, "t0");
         break;
+    }
 
-    case Op::Br:
-        // 伪代码：out.instr("j", blockLabel(f.name, in.labels[0]))
+        case Op::Br:
+        // 无条件跳转到目标块标签
+        out.instr("j", blockLabel(f.name, in.labels[0]));
         break;
 
     case Op::BrCond:
-        // 伪代码：
-        //   ra.loadOp(in.operands[0], "t0")                 // cond 是 i1，值 0/1
-        //   out.instr("bnez", "t0, " + blockLabel(f.name, in.labels[0]))
-        //   out.instr("j", blockLabel(f.name, in.labels[1]))
+        // 条件（i1，值 0/1）非零跳 then，否则跳 else
+        ra.loadOp(in.operands[0], "t0");
+        out.instr("bnez", "t0, " + blockLabel(f.name, in.labels[0]));
+        out.instr("j", blockLabel(f.name, in.labels[1]));
         break;
 
     case Op::Ret:
-        // 伪代码：
-        //   ra.loadOp(in.operands[0], "t0")   // 返回值（i64 → C4 装进 a0/a1 对）
-        //   out.instr("mv", "a0, t0")
-        //   emitEpilogue(out, fi)
+        // 返回值装 a0，现打 epilogue
+        ra.loadOp(in.operands[0], "t0");
+        out.instr("mv", "a0, t0");
+        emitEpilogue(out, fi);
         break;
 
     case Op::RetVoid:
-        // 伪代码：emitEpilogue(out, fi)
-        // （main 的返回已在 IR 阶段落成 ret i32 0，不会走到这里）
+        // main 的返回已在 IR 阶段落成 ret i32 0，这里是 void 函数的路径
+        emitEpilogue(out, fi);
         break;
 
     case Op::Call: {
-        // 伪代码：
-        //   1. callee = in.args[0].second.text（可能带 '@' 前缀，strip 掉）
-        //      特例：callee == "llvm.memcpy.p0.p0.i32" → 改用 "memcpy"
-        //      （REIMU libc 提供；前 3 个实参原样传，第 4 个 i1 对齐参数丢弃）
-        //   2. 逐个求实参 args[1..]：
-        //      ra.loadOp(args[i].second, "t0")
-        //      out.emitStore("t0", fi.callArgOff + 4*(i-1), "sp", 4)
-        //      ——先全摆进帧内暂存区，避免装载过程覆盖还没读的 a 寄存器
-        //   3. 统一装参：for i in 0..n-1:
-        //      out.emitLoad("a"+to_string(i), fi.callArgOff + 4*i, "sp", 4)
-        //      （超过 8 个参数：TODO(C2) 压栈传参，先 abort 占位）
-        //   4. out.instr("call", AsmPrinter::sanitize(callee))
-        //   5. in.result.text 非空 → ra.storeReg(in.result.text, "a0")
-        //      （storeReg 的实现是 emitStore(tmp=src...)，注意它的参数顺序：
-        //       这里把 "a0" 当 tmp 传进去即可，记得确认 storeReg 没假设 t 寄存器）
-        //      （i64 返回 → C4：a0=lo 存低槽，a1=hi 存高槽）
+        // 函数调用（ABI 三步法）：
+        //   1. 实参逐个求值 → 帧内暂存区（求值与装参解耦，互不覆盖）
+        //   2. 暂存区统一装进 a0-a7
+        //   3. call + 从 a0 收返回值
+        // llvm.memcpy 内建特判为 libc 的 memcpy（丢弃第 4 个 i1 参数）
+        std::string callee = in.args[0].second.text;
+        if (!callee.empty() && callee[0] == '@') callee = callee.substr(1);
+        int nArgs = (int)in.args.size() - 1;
+        if (callee == "llvm.memcpy.p0.p0.i32") {
+            callee = "memcpy";
+            nArgs = 3;
+        }
+        if (nArgs > 8) {
+            // TODO(C2) 压栈传参：第 9 个起的实参在装参阶段
+            //   out.emitStore 到 0(sp) + 4*(i-8)（帧底，正好是被调方
+            //   开帧后的"头顶"）；被调方 prologue 里从
+            //   fi.frameSize + 4*(i-8)(sp) 读回再落槽
+            std::cerr << "codegen: >8 call args not supported yet (C2)\n";
+            std::abort();
+        }
+        for (int i = 1; i <= nArgs; ++i) {
+            ra.loadOp(in.args[i].second, "t0");
+            out.emitStore("t0", fi.callArgOff + 4 * (i - 1), "sp", 4);
+        }
+        for (int i = 0; i < nArgs; ++i) {
+            out.emitLoad("a" + std::to_string(i), fi.callArgOff + 4 * i, "sp", 4);
+        }
+        out.instr("call", AsmPrinter::sanitize(callee));
+        if (!in.result.text.empty()) {
+            ra.storeReg(in.result.text, "a0");
+        }
         break;
     }
 
@@ -206,27 +246,27 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
 }
 
 // ---- 单函数翻译 ----
+// 四步：layoutFrame 算帧 → globl/label 立入口 → prologue（开帧、存 ra、
+// 参数 a0-a7 落溢出槽）→ 逐块贴块标签、逐条派给 emitInstr
 void emitFunction(const ll::Function& f, const ll::Module& m, AsmPrinter& out) {
     FrameInfo fi = layoutFrame(f, m);
     RegAlloc ra(fi, out);
 
-    // 伪代码（C1）：
-    //   1. out.globl(f.name); out.label(AsmPrinter::sanitize(f.name))
-    //   2. prologue：
-    //      开帧：frameSize ∈ [-2048,2047] → addi sp, sp, -frameSize
-    //            否则 → out.emitLoadImm("t0", frameSize) + sub sp, sp, t0
-    //      out.emitStore("ra", fi.raOffset, "sp", 4)
-    //      参数落槽：for i < f.params.size()（且 i < 8）：
-    //        out.emitStore("a"+to_string(i), fi.spillOff.at(params[i].second), "sp", 4)
-    //        （参数名在 IR 里是寄存器，entry 块的 store 会把它读走）
-    //   3. 逐块：
-    //      for (bb : f.blocks)：
-    //        out.label(blockLabel(f.name, bb.name))
-    //        for (instr : bb.instrs)：emitInstr(instr, f, m, fi, ra, out)
-
-    // TODO(C1)：按上面伪代码实现。骨架先保证结构在：
     out.globl(f.name);
     out.label(AsmPrinter::sanitize(f.name));
+    // 开帧（frameSize 超立即数范围时降级 li+sub）
+    if (fi.frameSize <= 2047) {
+        out.instr("addi", "sp, sp, -" + std::to_string(fi.frameSize));
+    } else {
+        out.emitLoadImm("t0", fi.frameSize);
+        out.instr("sub", "sp, sp, t0");
+    }
+    out.emitStore("ra", fi.raOffset, "sp", 4);
+    // 参数落槽：a0-a7 → 各参数的溢出槽（超过 8 个的压栈参数是 C2 的活）
+    // （注意键要带 '%' 前缀，与操作数里的 Reg 文本一致）
+    for (int i = 0; i < (int)f.params.size() && i < 8; ++i) {
+        out.emitStore("a" + std::to_string(i), fi.spillOff.at("%" + f.params[i].second), "sp", 4);
+    }
     for (const auto& bb : f.blocks) {
         out.label(blockLabel(f.name, bb.name));
         for (const auto& instr : bb.instrs) {
@@ -241,12 +281,19 @@ std::string emitAsm(const ll::Module& m) {
     AsmPrinter out;
     out.comment("Rx compiler: rv32im assembly (REIMU)");
 
-    // TODO(C2)：字符串常量
-    //   for (auto& [name, content] : m.globals)：
-    //     out.section(".rodata")
-    //     out.label(AsmPrinter::sanitize(name))   // "@.str.0" → "__str_0"
-    //     out.asciz(content)                      // content 是原始字节串
-    //   然后 out.section(".text") 再进函数区
+    // TODO(C2) 字符串常量铺 .rodata 段。伪代码：
+    //   if (!m.globals.empty()) {
+    //       out.section(".rodata");
+    //       for (const auto& [name, content] : m.globals) {
+    //           // name 带 '@'（"@.str.0"），sanitize 后成 "__str_0"——
+    //           // 和 loadOp 的 Global 分支用同一个 sanitize，两边对上
+    //           out.label(AsmPrinter::sanitize(name));
+    //           // content 是原始字节串；asciz 内部转义不可打印字符、补 \0。
+    //           // 若 REIMU 的 .asciz 不认 \ooo 转义，备选：逐字节 .byte 列表
+    //           out.asciz(content);
+    //       }
+    //   }
+    //   （然后照旧 out.section(".text") 进函数区）
 
     out.section(".text");
     for (const ll::Function& f : m.functions) emitFunction(f, m, out);

@@ -1,51 +1,71 @@
 #include "codegen/regalloc.h"
 
+#include <cstdlib>
+#include <iostream>
+
 // ============================================================
-// loadOp(v, tmp) 伪代码——按 Value 三态分派：
-//
-//   Imm：    out_.emitLoadImm(tmp, v.immValue())
-//            （超 12 位常量自动 lui+addi，AsmPrinter 已处理）
-//
-//   Reg：    先查 frame_.allocaOff：
-//              命中 → loadAllocaAddr(v.text, tmp) 直接返回
-//              （alloca 的"值"是槽地址本身，槽里没有指针可读）
-//            否则查 frame_.spillOff：
-//              命中 → out_.emitLoad(tmp, 偏移, "sp", 4)
-//              都没中 → 编译器内部 bug，往 stderr 打印寄存器名并 abort
-//                       （早暴露比生成错误汇编好）
-//
-//   Global： TODO(C2)——目前只有字符串常量 @.str.N（text 带 '@' 前缀）。
-//            取地址：把名字 sanitize 后 lui tmp, %hi(label) + addi tmp, tmp, %lo(label)。
-//            ★ REIMU 不认 %hi/%lo 重定位的话，备选方案：
-//              把 .rodata 放固定地址，直接在汇编期算绝对地址。
-//            （call 的 callee 也是 Global，但 callee 不走 loadOp——
-//             它翻译成 call 指令的操作数，在 codegen.cpp 的 Call 分支处理）
-//
-// storeReg(regName, tmp) 伪代码：
-//   查 frame_.spillOff.at(regName) → out_.emitStore(tmp, 偏移, "sp", 4)
-//   （alloca 结果名永远不会出现在这里：Alloca 分支不产生指令）
-//
-// loadAllocaAddr(regName, tmp) 伪代码：
-//   off = frame_.allocaOff.at(regName)；
-//   off ∈ [-2048,2047] → addi tmp, sp, off
-//   否则 → emitLoadImm(tmp, off) + add tmp, sp, tmp
+// regalloc v1：朴素全溢出（规则见 docs/ir-to-asm-rules.md §5）
 // ============================================================
 
 namespace codegen {
 
+// 按 Value 三态分派装载：Imm→立即数；Reg→先查 allocaOff（命中=槽地址本身，
+// addi 现算）再查 spillOff（命中=槽里存的数据，lw 读回）；
+// Global（字符串常量取地址）是 C2 的活，先 abort 占位
 void RegAlloc::loadOp(const ll::Value& v, const std::string& tmp) {
-    // TODO(C1)：按上面伪代码实现（Global 分支留 C2，先 abort 占位）
-    (void)v; (void)tmp;
+    if (v.kind == ll::Value::Kind::Imm) {
+        out_.emitLoadImm(tmp, v.immValue());
+        return;
+    }
+    if (v.kind == ll::Value::Kind::Global) {
+        // TODO(C2) 字符串常量取地址。伪代码：
+        //   // text 带 '@'（"@.str.0"），sanitize 后与 .rodata 段标签一致
+        //   std::string label = AsmPrinter::sanitize(v.text);
+        //   // %hi/%lo 是汇编器/链接器重定位：lui 装符号地址高 20 位，
+        //   // addi 补低 12 位（REIMU 已验证支持——runtime.s 里 clang
+        //   // 生成的字符串寻址就是这么写的）
+        //   out_.instr("lui",  tmp + ", %hi(" + label + ")");
+        //   out_.instr("addi", tmp + ", " + tmp + ", %lo(" + label + ")");
+        //   return;
+        std::cerr << "regalloc: Global operand not supported yet: "
+                  << v.text << std::endl;
+        std::abort();
+    }
+    // Reg：两张表各查一次
+    if (frame_.allocaOff.count(v.text)) {
+        loadAllocaAddr(v.text, tmp);
+        return;
+    }
+    auto it = frame_.spillOff.find(v.text);
+    if (it != frame_.spillOff.end()) {
+        out_.emitLoad(tmp, it->second, "sp", 4);
+        return;
+    }
+    std::cerr << "regalloc: unknown register: " << v.text << std::endl;
+    std::abort();
 }
 
+// 把 tmp 写回虚拟寄存器的溢出槽；查不到=编译器内部 bug，立即 abort
 void RegAlloc::storeReg(const std::string& regName, const std::string& tmp) {
-    // TODO(C1)：按上面伪代码实现
-    (void)regName; (void)tmp;
+    auto it = frame_.spillOff.find(regName);
+    if (it == frame_.spillOff.end()) {
+        std::cerr << "regalloc: storeReg to unknown register: "
+                  << regName << std::endl;
+        std::abort();
+    }
+    out_.emitStore(tmp, it->second, "sp", 4);
 }
 
+// alloca 结果当地址用：addi 现算；偏移超 12 位立即数范围时
+// 先 emitLoadImm 把偏移装进 tmp，再走寄存器加法
 void RegAlloc::loadAllocaAddr(const std::string& regName, const std::string& tmp) {
-    // TODO(C1)：按上面伪代码实现
-    (void)regName; (void)tmp;
+    int off = frame_.allocaOff.at(regName);
+    if (off >= -2048 && off <= 2047) {
+        out_.instr("addi", tmp + ", sp, " + std::to_string(off));
+    } else {
+        out_.emitLoadImm(tmp, off);
+        out_.instr("add", tmp + ", sp, " + tmp);
+    }
 }
 
 } // namespace codegen

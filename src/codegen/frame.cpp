@@ -1,46 +1,110 @@
 #include "codegen/frame.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
 // ============================================================
-// layoutFrame 伪代码（两遍扫描 + 一次收尾）：
-//
-// 槽大小/对齐规则（rv32 ilp32，与 IR 阶段 sizeOfType 同规则）：
-//   i1/i8 → 1 字节，对齐 1；i32/ptr → 4 对齐 4；i64 → 8 对齐 8；
-//   Array → type.size()，对齐 = 元素对齐（简化：直接按 4，元素含 i64 才 8）；
-//   Struct → m.structLayouts.at(structName).bytes / .align。
-//   ★ 简化许可：标量 alloca 槽统一按 4 对齐占位（i8 槽也占 4 字节）——
-//     load/store 宽度由指令 type 决定，槽位大一号不影响正确性，
-//     只浪费 3 字节。数组/struct 的 alloca 必须按真实 size，
-//     因为 GEP 按元素真实偏移寻址。
-//
-// 第一遍——收集槽位需求：
-//   for (instr in 所有 block)：
-//     Alloca：result.text → 记 (大小, 对齐)。★不要再为它建溢出槽。
-//     其它有 result（result.text 非空）的指令：
-//       i64 结果 → 溢出槽 8 字节对齐 8（C4 才出现，先登记规则）；
-//       其余 → 溢出槽 4 字节对齐 4。
-//   函数参数 f.params：每个参数名一个 4 字节溢出槽
-//     （prologue 把 a0-a7 存进来；sret 的隐藏 ptr 参数同规则）。
-//
-// 第二遍——排偏移（offset 从 0 累加，每放一个槽先 offset = align_up(offset, 槽对齐)）：
-//   1. ra 槽：4 字节，记 raOffset；
-//   2. 参数暂存区：32 字节（8 槽 × 4），记 callArgOff——call 翻译时先把
-//      实参值逐个存这里，避免装载过程互相覆盖 a 寄存器；
-//   3. alloca 槽区：按"对齐大的先放"排序后排，减少填充浪费；
-//      每个 alloca 结果名 → allocaOff；
-//   4. 溢出槽区：每个寄存器名 → spillOff。
-//
-// 收尾：
-//   frameSize = align_up(offset, 16)。
-//   ★ REIMU 栈只有 32KB：frameSize 超过 ~28KB 时打印一行 warning 到 stderr
-//     （不报错，先跑；大帧测试点 RE 时再来做槽位复用——计划文档 §6 风险 1）。
+// frame：栈帧布局的实现（规则见 docs/ir-to-asm-rules.md §2）
 // ============================================================
 
 namespace codegen {
 
+// 按 IR type 求 alloca 槽的 (大小, 对齐)；Struct 查模块布局表
+static std::pair<int, int> slotSizeAlign(const ll::Type& t, const ll::Module& m) {
+    switch (t.kind) {
+        case ll::Type::Kind::I1:
+        case ll::Type::Kind::I8:
+            return {1, 1};
+        case ll::Type::Kind::I32:
+        case ll::Type::Kind::Ptr:
+        case ll::Type::Kind::F32:
+            return {4, 4};
+        case ll::Type::Kind::I64:
+        case ll::Type::Kind::F64:
+            return {8, 8};
+        case ll::Type::Kind::Array: {
+            auto [es, ea] = slotSizeAlign(*t.elem, m);
+            return {es * t.arrayLen, ea};
+        }
+        case ll::Type::Kind::Struct: {
+            const ll::StructLayout& l = m.structLayouts.at(t.structName);
+            return {l.bytes, l.align};
+        }
+        default:
+            return {0, 1};
+    }
+}
+
 FrameInfo layoutFrame(const ll::Function& f, const ll::Module& m) {
-    // TODO(C1)：按上面伪代码实现
-    (void)f; (void)m;
-    return {};
+    struct SlotReq {
+        std::string name;
+        int size;
+        int align;
+    };
+    std::vector<SlotReq> allocas;
+    std::vector<SlotReq> spills;
+    bool hasCall = false;
+    int maxCallArgs = 0;
+    for (const ll::BasicBlock& bb : f.blocks) {
+        for (const ll::Instr& in : bb.instrs) {
+            if (in.op == ll::OpCode::Alloca) {
+                auto [sz, al] = slotSizeAlign(in.type, m);
+                allocas.push_back({in.result.text, sz, al});
+            } else if (!in.result.text.empty()) {
+                // 溢出槽最小 4 字节（storeReg 一律 sw，小槽会被踩邻居）；
+                // i64 结果 8 字节（C4）。结果类型按指令种类取：
+                // ICmp→i1、ZExt/SExt/Trunc→auxType、其余→type
+                ll::Type rt = in.type;
+                if (in.op == ll::OpCode::ICmp) rt = ll::Type::i1();
+                else if (in.op == ll::OpCode::ZExt || in.op == ll::OpCode::SExt ||
+                         in.op == ll::OpCode::Trunc) rt = in.auxType;
+                bool wide = (rt.kind == ll::Type::Kind::I64);
+                spills.push_back({in.result.text, wide ? 8 : 4, wide ? 8 : 4});
+            }
+            if (in.op == ll::OpCode::Call) {
+                hasCall = true;
+                maxCallArgs = std::max(maxCallArgs, (int)in.args.size() - 1);
+            }
+        }
+    }
+
+    // 第二遍：排偏移。顺序 ra 槽 → 调用参数暂存区 → alloca 区（对齐降序）
+    // → 溢出槽区（含参数），收尾 16 对齐
+    auto alignUp = [](int off, int a) {
+        return (off + a - 1) / a * a;
+    };
+    FrameInfo fi;
+    int off = 0;
+    // ra 槽：统一保留（叶子函数优化省 4 字节不值得引入两套 prologue 约定）
+    off = alignUp(off, 4);
+    fi.raOffset = off;
+    off += 4;
+    fi.callArgOff = off;
+    off += std::min(maxCallArgs, 8) * 4;
+    std::sort(allocas.begin(), allocas.end(), [](auto& a, auto& b) {
+       return a.align > b.align;
+    });
+    for (auto& s : allocas) {
+        off = alignUp(off, s.align);
+        fi.allocaOff[s.name] = off;
+        off += s.size;
+    }
+    for (auto& [ty, name] : f.params) {
+        // params 里存的名字不带 '%'（打印时才加），操作数里的 Reg 文本带 '%'
+        // ——统一成带 '%' 的再登记，保证 loadOp 能查到
+        (void)ty;
+        spills.push_back({"%" + name, 4, 4});
+    }
+    for (auto& s : spills) {
+        if (fi.spillOff.count(s.name)) continue;
+        off = alignUp(off, s.align);
+        fi.spillOff[s.name] = off;
+        off += s.size;
+    }
+    fi.frameSize = alignUp(off, 16);
+    if (fi.frameSize > 28 * 1024) fprintf(stderr, "warning: frame %d bytes\n", fi.frameSize);
+    return fi;
 }
 
 } // namespace codegen
