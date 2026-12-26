@@ -76,6 +76,9 @@ FrameInfo layoutFrame(const ll::Function& f, const ll::Module& m) {
     };
     FrameInfo fi;
     int off = 0;
+    // 外发压栈参数区：放在帧底（offset 0），被调方从自己 frameSize+4k 读
+    fi.stackArgOff = off;
+    off += 4 * std::max(0, maxCallArgs - 8);
     // ra 槽：统一保留（叶子函数优化省 4 字节不值得引入两套 prologue 约定）
     off = alignUp(off, 4);
     fi.raOffset = off;

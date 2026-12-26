@@ -196,9 +196,10 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
         break;
 
     case Op::Call: {
-        // 函数调用（ABI 三步法）：
-        //   1. 实参逐个求值 → 帧内暂存区（求值与装参解耦，互不覆盖）
-        //   2. 暂存区统一装进 a0-a7
+        // 函数调用（ABI）：
+        //   1. 前 8 个实参：求值 → 帧内暂存区 → 统一装进 a0-a7
+        //   2. 第 9 个起的实参：求值后直接存到帧底外发区（不占寄存器），
+        //      被调方从自己 frameSize+4k 处读
         //   3. call + 从 a0 收返回值
         // llvm.memcpy 内建特判为 libc 的 memcpy（丢弃第 4 个 i1 参数）
         std::string callee = in.args[0].second.text;
@@ -208,20 +209,18 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
             callee = "memcpy";
             nArgs = 3;
         }
-        if (nArgs > 8) {
-            // TODO(C2) 压栈传参：第 9 个起的实参在装参阶段
-            //   out.emitStore 到 0(sp) + 4*(i-8)（帧底，正好是被调方
-            //   开帧后的"头顶"）；被调方 prologue 里从
-            //   fi.frameSize + 4*(i-8)(sp) 读回再落槽
-            std::cerr << "codegen: >8 call args not supported yet (C2)\n";
-            std::abort();
-        }
-        for (int i = 1; i <= nArgs; ++i) {
+        int regArgs = std::min(nArgs, 8);
+        for (int i = 1; i <= regArgs; ++i) {
             ra.loadOp(in.args[i].second, "t0");
             out.emitStore("t0", fi.callArgOff + 4 * (i - 1), "sp", 4);
         }
-        for (int i = 0; i < nArgs; ++i) {
+        for (int i = 0; i < regArgs; ++i) {
             out.emitLoad("a" + std::to_string(i), fi.callArgOff + 4 * i, "sp", 4);
+        }
+        // 压栈参数（第 9 个起）：放外发区，位置 = stackArgOff + 4*(参数序号-9)
+        for (int i = 9; i <= nArgs; ++i) {
+            ra.loadOp(in.args[i].second, "t0");
+            out.emitStore("t0", fi.stackArgOff + 4 * (i - 9), "sp", 4);
         }
         out.instr("call", AsmPrinter::sanitize(callee));
         if (!in.result.text.empty()) {
@@ -262,10 +261,15 @@ void emitFunction(const ll::Function& f, const ll::Module& m, AsmPrinter& out) {
         out.instr("sub", "sp, sp, t0");
     }
     out.emitStore("ra", fi.raOffset, "sp", 4);
-    // 参数落槽：a0-a7 → 各参数的溢出槽（超过 8 个的压栈参数是 C2 的活）
+    // 参数落槽：a0-a7 → 各参数的溢出槽；
+    // 第 9 个起的参数由调用方压在栈上（我们的帧顶 frameSize+4k 处），读回落槽
     // （注意键要带 '%' 前缀，与操作数里的 Reg 文本一致）
     for (int i = 0; i < (int)f.params.size() && i < 8; ++i) {
         out.emitStore("a" + std::to_string(i), fi.spillOff.at("%" + f.params[i].second), "sp", 4);
+    }
+    for (int i = 8; i < (int)f.params.size(); ++i) {
+        out.emitLoad("t0", fi.frameSize + 4 * (i - 8), "sp", 4);
+        out.emitStore("t0", fi.spillOff.at("%" + f.params[i].second), "sp", 4);
     }
     for (const auto& bb : f.blocks) {
         out.label(blockLabel(f.name, bb.name));
@@ -281,20 +285,15 @@ std::string emitAsm(const ll::Module& m) {
     AsmPrinter out;
     out.comment("Rx compiler: rv32im assembly (REIMU)");
 
-    // TODO(C2) 字符串常量铺 .rodata 段。伪代码：
-    //   if (!m.globals.empty()) {
-    //       out.section(".rodata");
-    //       for (const auto& [name, content] : m.globals) {
-    //           // name 带 '@'（"@.str.0"），sanitize 后成 "__str_0"——
-    //           // 和 loadOp 的 Global 分支用同一个 sanitize，两边对上
-    //           out.label(AsmPrinter::sanitize(name));
-    //           // content 是原始字节串；asciz 内部转义不可打印字符、补 \0。
-    //           // 若 REIMU 的 .asciz 不认 \ooo 转义，备选：逐字节 .byte 列表
-    //           out.asciz(content);
-    //       }
-    //   }
-    //   （然后照旧 out.section(".text") 进函数区）
-
+    // 字符串常量铺 .rodata 段（有字面量才开段）：
+    // 标签名 sanitize 后与 loadOp 的 Global 分支一致，asciz 补 \0
+    if (!m.globals.empty()) {
+        out.section(".rodata");
+        for (const auto& [name, content] : m.globals) {
+            out.label(AsmPrinter::sanitize(name));
+            out.asciz(content);
+        }
+    }
     out.section(".text");
     for (const ll::Function& f : m.functions) emitFunction(f, m, out);
     return out.str();

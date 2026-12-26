@@ -30,6 +30,8 @@ struct FrameInfo {
     int frameSize = 0;      // 总帧大小（向上取整到 16，psABI 栈对齐要求）
     int raOffset = 0;       // ra 保存槽偏移
     int callArgOff = 0;     // 调用参数暂存区起点（32 字节，8 个槽）
+    int stackArgOff = 0;    // 外发压栈参数区起点（帧底，4*maxStackArgs 字节；
+                            // 第 9 个起的实参放这里，被调方从 frameSize+4k 读）
     // alloca 结果寄存器名（%x.addr）→ 槽偏移。
     // 查到了说明这个寄存器的"值"是地址本身：用 addi 现算，不做 lw。
     std::unordered_map<std::string, int> allocaOff;

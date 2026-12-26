@@ -27,9 +27,10 @@ void RegAlloc::loadOp(const ll::Value& v, const std::string& tmp) {
         //   out_.instr("lui",  tmp + ", %hi(" + label + ")");
         //   out_.instr("addi", tmp + ", " + tmp + ", %lo(" + label + ")");
         //   return;
-        std::cerr << "regalloc: Global operand not supported yet: "
-                  << v.text << std::endl;
-        std::abort();
+        std::string label = AsmPrinter::sanitize(v.text);
+        out_.instr("lui", tmp + ", %hi(" + label + ")");
+        out_.instr("addi", tmp + ", " + tmp + ", %lo(" + label + ")");
+        return;
     }
     // Reg：两张表各查一次
     if (frame_.allocaOff.count(v.text)) {
