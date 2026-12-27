@@ -46,7 +46,13 @@ struct Value {
     bool isReg() const { return kind == Kind::Reg; }
     bool isImm() const { return kind == Kind::Imm; }
     bool isGlobal() const { return kind == Kind::Global; }
-    int immValue() const { return std::stoi(text); }   // 仅 Imm 用
+    // 仅 Imm 用。"null"（空指针字面量）按 0 处理；
+    // stoll 后截断：u32 大数（如 4294967295）按 32 位回绕成负数，
+    // 与 rv32 的二进制表示一致
+    int immValue() const {
+        if (text == "null") return 0;
+        return (int)std::stoll(text);
+    }
     const std::string& str() const { return text; }    // emit 用
 };
 

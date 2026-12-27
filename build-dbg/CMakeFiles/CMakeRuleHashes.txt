@@ -1,0 +1,3 @@
+# Hashes of file build rules.
+5e4783cce34a43a9cd8b60a3b2cc109b generated/RustLexer.cpp
+16596c8d5d747fc68e02dd3530ad0548 generated/RustParser.cpp

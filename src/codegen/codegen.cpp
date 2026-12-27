@@ -232,67 +232,52 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
             break;
         }
 
-        case Op::GEP:
-            // 成员地址计算：auxType=容器（Array/Struct），operands=[基址,0,下标]，
-            // 结果=基址+偏移，是地址值住溢出槽。Struct 偏移查布局表；
-            // Array 常量下标编译期算偏移，变量下标运行时 mul
+        case Op::GEP: {
+            // 成员地址计算，两种输入形态：
+            //   容器形态（auxType = Array/Struct）：operands = [基址, 0, 下标]，
+            //     Struct 偏移查布局表，Array 偏移 = 下标 × 元素大小；
+            //   单下标形态（Vec 元素/字符串数据，auxType = 元素类型本身）：
+            //     operands = [基址, 下标]，偏移 = 下标 × sizeof(auxType)。
+            // 下标是 Imm → 编译期算偏移；是 Reg → 运行时 mul。结果住溢出槽
+            // 形态判别看下标个数而不是 auxType.kind：
+            // 双下标 [基址, 0, idx] = 容器形态（Struct 查字段偏移、Array 按元素步进）；
+            // 单下标 [基址, idx] = 裸指针步进（Vec 元素/字符串数据），
+            // auxType 就是元素类型（也可能是 Struct——Vec<struct> 的元素）
             int off = 0;
-            if (in.auxType.kind == ll::Type::Kind::Struct) {
-                int fieldIdx = in.operands[2].immValue();
-                off = m.structLayouts.at(in.auxType.structName).fieldOffsets[fieldIdx];
-            }
-
-            //   B. Array（元素下标可能是 Imm 或 Reg）：
-            //        int elemSize = llTypeSize(*in.auxType.elem, m);
-            //      B1. 下标是 Imm：off = immValue() * elemSize → 常量偏移路径
-            //      B2. 下标是 Reg：走"动态偏移"路径：
-            //            ra.loadOp(in.operands[2], "t2");       // t2 = 下标值
-            //            out.emitLoadImm("t0", elemSize);       // t0 = 元素大小
-            //            out.instr("mul", "t2, t2, t0");        // t2 = 下标*大小
-            //            （优化可选：elemSize 是 2 的幂时改用 slli）
-            if (in.auxType.kind == ll::Type::Kind::Array) {
-                int elemSize = llTypeSize(*in.auxType.elem, m);
-                if (in.operands[2].isImm()) {
-                    off = in.operands[2].immValue() * elemSize;
+            bool dynamicOff = false;
+            const ll::Value& idx = in.operands.back();
+            if (in.operands.size() == 3 &&
+                in.auxType.kind == ll::Type::Kind::Struct) {
+                off = m.structLayouts.at(in.auxType.structName)
+                          .fieldOffsets[idx.immValue()];
+            } else {
+                int elemSize = (in.operands.size() == 3)
+                    ? llTypeSize(*in.auxType.elem, m)   // Array 容器形态
+                    : llTypeSize(in.auxType, m);        // 单下标：auxType=元素类型
+                if (idx.isImm()) {
+                    off = idx.immValue() * elemSize;
                 } else {
-                    // 变量下标：偏移 = 下标 × 元素大小，运行时算
-                    ra.loadOp(in.operands[2], "t2");
+                    dynamicOff = true;
+                    ra.loadOp(idx, "t2");
                     out.emitLoadImm("t0", elemSize);
                     out.instr("mul", "t2, t2, t0");
                 }
             }
-            //
-            // 第 2 步：基址 + 偏移 → 结果
-            //   常量偏移：
-            //     ra.loadOp(in.operands[0], "t1");               // t1 = 基址
-            //     off == 0        → out.instr("mv", "t0, t1")
-            //     off ∈ ±2047     → out.instr("addi", "t0, t1, off")
-            //     否则 → out.emitLoadImm("t0", off); out.instr("add", "t0, t1, t0")
-            //   动态偏移（t2 已是字节偏移）：
-            //     ra.loadOp(in.operands[0], "t1");
-            //     out.instr("add", "t0, t1, t2");
-            //
-            // 第 3 步：ra.storeReg(in.result.text, "t0")
-            //
-            // 注意：loadOp 只用 t0/t1/t6，动态路径里 t2 不会被 loadOp 覆盖，
-            //       但 loadOp(基址, "t1") 必须放在 mul 之后（否则顺序无所谓，
-            //       只要 t2 的生命周期不被打断）
-            // 基址 + 偏移 → 结果（常量偏移走立即数路径，动态偏移已在 t2）
+            // 基址 + 偏移 → 结果
             ra.loadOp(in.operands[0], "t1");
-            if (in.operands[2].isImm()) {
-                if (off == 0) {
-                    out.instr("mv", "t0, t1");
-                } else if (off >= -2048 && off <= 2047) {
-                    out.instr("addi", "t0, t1, " + std::to_string(off));
-                } else {
-                    out.emitLoadImm("t0", off);
-                    out.instr("add", "t0, t1, t0");
-                }
-            } else {
+            if (dynamicOff) {
                 out.instr("add", "t0, t1, t2");
+            } else if (off == 0) {
+                out.instr("mv", "t0, t1");
+            } else if (off >= -2048 && off <= 2047) {
+                out.instr("addi", "t0, t1, " + std::to_string(off));
+            } else {
+                out.emitLoadImm("t0", off);
+                out.instr("add", "t0, t1, t0");
             }
             ra.storeReg(in.result.text, "t0");
             break;
+        }
     }
     (void)f; (void)m; (void)fi; (void)ra; (void)out;
 }

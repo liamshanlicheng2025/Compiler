@@ -11,12 +11,8 @@ SEMANTIC = ./compiler {source}
 # IR 阶段：输出 LLVM IR 文本到 {output}
 IR = ./compiler --emit-llvm {source} -o {output}
 
-# Codegen 阶段（过渡方案：IR 经 clang 落汇编；自写后端就绪后替换为
-#   ./compiler --emit-asm {source} -o {output}）
-CODEGEN = ./compiler --emit-llvm {source} -o {output}.ll && \
-    clang -S -x ir --target=riscv32-unknown-none-elf -march=rv32im -mabi=ilp32 \
-    -O0 -mllvm -riscv-no-aliases {output}.ll -o {output} && \
-    sed -i 's/@plt//g' {output}
+# Codegen 阶段：自写后端（ll::Module 对象树 → rv32 汇编，REIMU 白名单）
+CODEGEN = ./compiler --emit-asm {source} -o {output}
 
 # 本地用 ravel 跑；评测机的 RUN 由评测环境提供（REIMU）
 RUN = $(HOME)/tools/ravel/install/bin/ravel --input-file=/dev/null \

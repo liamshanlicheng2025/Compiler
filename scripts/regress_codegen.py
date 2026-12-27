@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Codegen 套件回归：官方新仓库 reference/rx-testcases-2025/codegen/*（manifest 驱动）
 # 流程：compiler --emit-llvm → clang → riscv 汇编 → ravel 模拟 → diff 输出
-# 用法: python3 scripts/regress_codegen.py [目录名过滤子串...]
+# 用法: python3 scripts/regress_codegen.py [--self] [目录名过滤子串...]
+#   --self：用自写后端（compiler --emit-asm）代替 clang 产出测试汇编
 import subprocess, sys, tempfile, os, glob, shutil, json
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -11,8 +12,9 @@ COMPILER = os.path.join(ROOT, "build/compiler")
 CLANG = shutil.which("clang-15") or shutil.which("clang")
 RAVEL = os.path.expanduser("~/tools/ravel/install/bin/ravel")
 
+SELF_BACKEND = "--self" in sys.argv
 passed, errors = [], []
-filters = sys.argv[1:]
+filters = [a for a in sys.argv[1:] if a != "--self"]
 cats = sorted(d for d in os.listdir(SRC) if os.path.isdir(os.path.join(SRC, d)))
 for cat in cats:
     if filters and not any(f in cat for f in filters):
@@ -37,9 +39,19 @@ for cat in cats:
                         continue
                     ll = os.path.join(td, "t.ll")
                     open(ll, "wb").write(r.stdout)
-                    for s, out, extra in [
-                            (ll, "test.s", ["-O0", "-x", "ir"]),
-                            (BUILTIN, "builtin.s", ["-O2", "-fno-builtin"])]:
+                    if SELF_BACKEND:
+                        # 自写后端：--emit-asm 直接产出汇编，不过 clang
+                        with open(src) as f:
+                            r = subprocess.run([COMPILER, "--emit-asm"], stdin=f,
+                                               capture_output=True, timeout=60)
+                        if r.returncode != 0:
+                            errors.append((name, "self-codegen: " + r.stderr.decode()[:300]))
+                            continue
+                        open(s_test, "wb").write(r.stdout)
+                    for s, out, extra in (
+                        [(BUILTIN, "builtin.s", ["-O2", "-fno-builtin"])] if SELF_BACKEND
+                        else [(ll, "test.s", ["-O0", "-x", "ir"]),
+                              (BUILTIN, "builtin.s", ["-O2", "-fno-builtin"])]):
                         c = subprocess.run([CLANG, "-S",
                                             "--target=riscv32-unknown-none-elf",
                                             "-march=rv32im", "-mabi=ilp32",

@@ -1,0 +1,3 @@
+/mnt/d/Compiler/build-dbg/CMakeFiles/compiler.dir
+/mnt/d/Compiler/build-dbg/CMakeFiles/edit_cache.dir
+/mnt/d/Compiler/build-dbg/CMakeFiles/rebuild_cache.dir
