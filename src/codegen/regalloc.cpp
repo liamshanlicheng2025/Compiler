@@ -18,15 +18,8 @@ void RegAlloc::loadOp(const ll::Value& v, const std::string& tmp) {
         return;
     }
     if (v.kind == ll::Value::Kind::Global) {
-        // TODO(C2) 字符串常量取地址。伪代码：
-        //   // text 带 '@'（"@.str.0"），sanitize 后与 .rodata 段标签一致
-        //   std::string label = AsmPrinter::sanitize(v.text);
-        //   // %hi/%lo 是汇编器/链接器重定位：lui 装符号地址高 20 位，
-        //   // addi 补低 12 位（REIMU 已验证支持——runtime.s 里 clang
-        //   // 生成的字符串寻址就是这么写的）
-        //   out_.instr("lui",  tmp + ", %hi(" + label + ")");
-        //   out_.instr("addi", tmp + ", " + tmp + ", %lo(" + label + ")");
-        //   return;
+        // 字符串常量取地址：sanitize 后与 .rodata 段标签一致，
+        // %hi/%lo 重定位拆成 lui（高 20 位）+ addi（低 12 位）
         std::string label = AsmPrinter::sanitize(v.text);
         out_.instr("lui", tmp + ", %hi(" + label + ")");
         out_.instr("addi", tmp + ", " + tmp + ", %lo(" + label + ")");

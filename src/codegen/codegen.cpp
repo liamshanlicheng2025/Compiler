@@ -230,15 +230,54 @@ void emitInstr(const ll::Instr& in, const ll::Function& f, const ll::Module& m,
     }
 
     case Op::GEP:
-        // TODO(C3)——伪代码预告：
-        //   auxType 是容器类型：
-        //     Array：地址 = 基址 + idx * elem.size()（idx 是操作数[1]，
-        //            可能是 Imm 或 Reg；Reg 时用 mul 或移位算）
-        //     Struct：地址 = 基址 + m.structLayouts.at(structName)
-        //            .fieldOffsets[idx]（idx 一定是 Imm；操作数序列是
-        //            [基址, 0, idx]，首索引 0 是 LLVM 惯例，跳过）
-        //   结果（地址）存溢出槽：它是个指针"值"，不是 alloca 槽
-        // 先 abort 占位。
+        // TODO(C3) 详细伪代码——成员地址计算：
+        //
+        // 输入形态（已对真实 IR 核对）：
+        //   in.auxType   = 容器类型（Array 或 Struct）
+        //   in.operands  = [基址, 0, 下标]（operands[1] 恒为 Imm 0，
+        //                  是 LLVM 惯例，跳过不看）
+        //   in.result    = 结果寄存器——一个"地址值"，住溢出槽（不是 alloca 槽）
+        //
+        // 第 0 步：先在本文件顶部加一个 static 辅助函数
+        //   // ll 类型字节数：Struct 查布局表（size() 对 Struct 返回 -1），
+        //   // 其余直接用 t.size()（Array 已递归乘好）
+        //   static int llTypeSize(const ll::Type& t, const ll::Module& m) {
+        //       return t.kind == ll::Type::Kind::Struct
+        //           ? m.structLayouts.at(t.structName).bytes : t.size();
+        //   }
+        //
+        // 第 1 步：算字节偏移，分两种容器——
+        //   A. Struct（字段下标一定是 Imm）：
+        //        int fieldIdx = in.operands[2].immValue();
+        //        int off = m.structLayouts.at(in.auxType.structName)
+        //                      .fieldOffsets[fieldIdx];
+        //      转到第 2 步的"常量偏移"路径。
+        //      （Vec 的字段访问也走这条路——"Vec" 布局表里有 {0,4,8}）
+        //
+        //   B. Array（元素下标可能是 Imm 或 Reg）：
+        //        int elemSize = llTypeSize(*in.auxType.elem, m);
+        //      B1. 下标是 Imm：off = immValue() * elemSize → 常量偏移路径
+        //      B2. 下标是 Reg：走"动态偏移"路径：
+        //            ra.loadOp(in.operands[2], "t2");       // t2 = 下标值
+        //            out.emitLoadImm("t0", elemSize);       // t0 = 元素大小
+        //            out.instr("mul", "t2, t2, t0");        // t2 = 下标*大小
+        //            （优化可选：elemSize 是 2 的幂时改用 slli）
+        //
+        // 第 2 步：基址 + 偏移 → 结果
+        //   常量偏移：
+        //     ra.loadOp(in.operands[0], "t1");               // t1 = 基址
+        //     off == 0        → out.instr("mv", "t0, t1")
+        //     off ∈ ±2047     → out.instr("addi", "t0, t1, off")
+        //     否则 → out.emitLoadImm("t0", off); out.instr("add", "t0, t1, t0")
+        //   动态偏移（t2 已是字节偏移）：
+        //     ra.loadOp(in.operands[0], "t1");
+        //     out.instr("add", "t0, t1, t2");
+        //
+        // 第 3 步：ra.storeReg(in.result.text, "t0")
+        //
+        // 注意：loadOp 只用 t0/t1/t6，动态路径里 t2 不会被 loadOp 覆盖，
+        //       但 loadOp(基址, "t1") 必须放在 mul 之后（否则顺序无所谓，
+        //       只要 t2 的生命周期不被打断）
         break;
     }
     (void)f; (void)m; (void)fi; (void)ra; (void)out;
