@@ -2,3 +2,4 @@
 build/
 kimi-export-*.md
 /compiler
+build-dbg/
